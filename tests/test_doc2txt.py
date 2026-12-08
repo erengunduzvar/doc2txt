@@ -1,0 +1,443 @@
+"""Automated test suite for doc2txt."""
+
+from __future__ import annotations
+
+import csv
+import subprocess
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from doc2txt.cli import main as cli_main
+from doc2txt.converters import SUPPORTED_TEXT_EXTS, convert_msg
+from doc2txt.gui import build_argv_from_state
+
+
+def _build_minimal_pdf(text: str) -> bytes:
+    """Create a valid minimal single-page PDF containing ASCII text."""
+    stream_data = f"BT\n/F1 12 Tf\n72 720 Td\n({text}) Tj\nET\n".encode("latin-1")
+    objects = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        (
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n"
+        ),
+        (
+            f"4 0 obj\n<< /Length {len(stream_data)} >>\nstream\n".encode("latin-1")
+            + stream_data
+            + b"endstream\nendobj\n"
+        ),
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = [0]
+    for obj in objects:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objects) + 1}\n".encode("latin-1"))
+    out.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("latin-1"))
+    out.extend(
+        (
+            f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref_pos}\n%%EOF\n"
+        ).encode("latin-1")
+    )
+    return bytes(out)
+
+
+def _write_odf(path: Path, content_xml: str) -> None:
+    """Create a minimal valid OpenDocument zip archive."""
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("content.xml", content_xml.encode("utf-8"))
+
+
+def _create_sample_docx(path: Path) -> None:
+    from docx import Document
+
+    doc = Document()
+    doc.add_paragraph("Merhaba Dünya ğüşıöçĞÜŞİÖÇ")
+    table = doc.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "Ad"
+    table.cell(0, 1).text = "Değer"
+    table.cell(1, 0).text = "Öğrenci"
+    table.cell(1, 1).text = "100"
+    doc.add_paragraph("Son paragraf")
+    doc.save(str(path))
+
+
+def _create_sample_pptx(path: Path) -> None:
+    from pptx import Presentation
+
+    prs = Presentation()
+    layout = prs.slide_layouts[1]
+    slide1 = prs.slides.add_slide(layout)
+    slide1.shapes.title.text = "Birinci Slayt"
+    slide1.placeholders[1].text = "İçerik Türkçe: şğıöç"
+    slide1.notes_slide.notes_text_frame.text = "Konuşmacı notu"
+
+    slide2 = prs.slides.add_slide(layout)
+    slide2.shapes.title.text = "İkinci Slayt"
+    prs.save(str(path))
+
+
+def _create_sample_xlsx(path: Path, multi_sheet: bool = False) -> None:
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws1 = wb.active
+    ws1.title = "Veriler"
+    ws1.append(["Şehir", "Nüfus"])
+    ws1.append(["İstanbul", 15000000])
+    if multi_sheet:
+        ws2 = wb.create_sheet("Özet")
+        ws2.append(["Toplam", 15000000])
+    wb.save(str(path))
+
+
+def _create_sample_odt(path: Path) -> None:
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+    xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+    xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+    xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">
+  <office:body>
+    <office:text>
+      <text:h>Başlık ODT</text:h>
+      <text:p>Paragraf<text:s text:c="2"/>metni ğüşıöç</text:p>
+      <table:table>
+        <table:table-row>
+          <table:table-cell><text:p>A1</text:p></table:table-cell>
+          <table:table-cell><text:p>B1</text:p></table:table-cell>
+        </table:table-row>
+      </table:table>
+    </office:text>
+  </office:body>
+</office:document-content>"""
+    _write_odf(path, xml)
+
+
+def _create_sample_odp(path: Path) -> None:
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+    xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+    xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+    xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0">
+  <office:body>
+    <office:presentation>
+      <draw:page draw:name="page1">
+        <draw:frame><draw:text-box><text:p>ODP Slayt 1</text:p></draw:text-box></draw:frame>
+      </draw:page>
+      <draw:page draw:name="page2">
+        <draw:frame><draw:text-box><text:p>ODP Slayt 2</text:p></draw:text-box></draw:frame>
+      </draw:page>
+    </office:presentation>
+  </office:body>
+</office:document-content>"""
+    _write_odf(path, xml)
+
+
+def _create_sample_ods(path: Path) -> None:
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+    xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+    xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+    xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">
+  <office:body>
+    <office:spreadsheet>
+      <table:table table:name="Tablo1">
+        <table:table-row>
+          <table:table-cell><text:p>Ürün</text:p></table:table-cell>
+          <table:table-cell><text:p>Fiyat</text:p></table:table-cell>
+          <table:table-cell table:number-columns-repeated="1024"/>
+        </table:table-row>
+        <table:table-row>
+          <table:table-cell><text:p>Kalem</text:p></table:table-cell>
+          <table:table-cell><text:p>42</text:p></table:table-cell>
+        </table:table-row>
+        <table:table-row table:number-rows-repeated="1000">
+          <table:table-cell table:number-columns-repeated="1024"/>
+        </table:table-row>
+      </table:table>
+    </office:spreadsheet>
+  </office:body>
+</office:document-content>"""
+    _write_odf(path, xml)
+
+
+def _create_sample_rtf(path: Path) -> None:
+    rtf = r"{\rtf1\ansi Merhaba RTF Dunyasi\par Ikinci satir}"
+    path.write_text(rtf, encoding="utf-8")
+
+
+class Doc2TxtTests(unittest.TestCase):
+    def test_single_and_mass_conversions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub = root / "alt_klasor"
+            sub.mkdir()
+            out_dir = root / "out"
+
+            _create_sample_docx(root / "belge.docx")
+            _create_sample_docx(root / "~$belge.docx")  # Lock file should be ignored
+            _create_sample_pptx(root / "sunum.pptx")
+            _create_sample_xlsx(root / "tek.xlsx", multi_sheet=False)
+            _create_sample_xlsx(sub / "coklu.xlsx", multi_sheet=True)
+            _create_sample_odt(sub / "yazi.odt")
+            _create_sample_odp(sub / "slayt.odp")
+            _create_sample_ods(sub / "hesap.ods")
+            _create_sample_rtf(root / "not.rtf")
+            (root / "dokuman.pdf").write_bytes(_build_minimal_pdf("Hello PDF World"))
+
+            # Dry run creates no output directory
+            rc_dry = cli_main([str(root), "-r", "-o", str(out_dir), "--dry-run", "-q"])
+            self.assertEqual(rc_dry, 0)
+            self.assertFalse(out_dir.exists())
+
+            # Full recursive mass conversion
+            rc = cli_main([str(root), "-r", "-o", str(out_dir), "-q"])
+            self.assertEqual(rc, 0)
+
+            # Verify lock file was ignored
+            self.assertFalse((out_dir / "~$belge.txt").exists())
+
+            # Verify docx
+            docx_txt = (out_dir / "belge.txt").read_text(encoding="utf-8")
+            self.assertIn("Merhaba Dünya ğüşıöçĞÜŞİÖÇ", docx_txt)
+            self.assertIn("Öğrenci\t100", docx_txt)
+
+            # Verify pptx
+            pptx_txt = (out_dir / "sunum.txt").read_text(encoding="utf-8")
+            self.assertIn("--- Slide 1 ---", pptx_txt)
+            self.assertIn("Birinci Slayt", pptx_txt)
+            self.assertIn("[Notes]\nKonuşmacı notu", pptx_txt)
+            self.assertIn("--- Slide 2 ---", pptx_txt)
+
+            # Verify single-sheet xlsx
+            with (out_dir / "tek.csv").open("r", encoding="utf-8", newline="") as fh:
+                rows = list(csv.reader(fh))
+            self.assertEqual(rows, [["Şehir", "Nüfus"], ["İstanbul", "15000000"]])
+
+            # Verify multi-sheet xlsx in subfolder
+            with (out_dir / "alt_klasor" / "coklu__Veriler.csv").open(
+                "r", encoding="utf-8", newline=""
+            ) as fh:
+                rows1 = list(csv.reader(fh))
+            with (out_dir / "alt_klasor" / "coklu__Özet.csv").open(
+                "r", encoding="utf-8", newline=""
+            ) as fh:
+                rows2 = list(csv.reader(fh))
+            self.assertEqual(rows1[1], ["İstanbul", "15000000"])
+            self.assertEqual(rows2, [["Toplam", "15000000"]])
+
+            # Verify odt, odp, ods
+            odt_txt = (out_dir / "alt_klasor" / "yazi.txt").read_text(encoding="utf-8")
+            self.assertIn("Başlık ODT", odt_txt)
+            self.assertIn("Paragraf  metni ğüşıöç", odt_txt)
+            self.assertIn("A1\tB1", odt_txt)
+
+            odp_txt = (out_dir / "alt_klasor" / "slayt.txt").read_text(encoding="utf-8")
+            self.assertIn("ODP Slayt 1", odp_txt)
+            self.assertIn("ODP Slayt 2", odp_txt)
+
+            with (out_dir / "alt_klasor" / "hesap.csv").open(
+                "r", encoding="utf-8", newline=""
+            ) as fh:
+                ods_rows = list(csv.reader(fh))
+            self.assertEqual(ods_rows, [["Ürün", "Fiyat"], ["Kalem", "42"]])
+
+            # Verify rtf and pdf
+            rtf_txt = (out_dir / "not.txt").read_text(encoding="utf-8")
+            self.assertIn("Merhaba RTF Dunyasi", rtf_txt)
+
+            pdf_txt = (out_dir / "dokuman.txt").read_text(encoding="utf-8")
+            self.assertIn("Hello PDF World", pdf_txt)
+
+            # Verify --skip-existing works without overwriting
+            (out_dir / "not.txt").write_text("CUSTOM", encoding="utf-8")
+            rc_skip = cli_main([str(root), "-r", "-o", str(out_dir), "--skip-existing", "-q"])
+            self.assertEqual(rc_skip, 0)
+            self.assertEqual((out_dir / "not.txt").read_text(encoding="utf-8"), "CUSTOM")
+
+    def test_ext_filter_and_bom(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_sample_xlsx(root / "data.xlsx")
+            _create_sample_rtf(root / "note.rtf")
+
+            rc = cli_main([str(root), "--ext", "xlsx", "--bom", "-q"])
+            self.assertEqual(rc, 0)
+            self.assertTrue((root / "data.csv").exists())
+            self.assertFalse((root / "note.txt").exists())
+
+            raw = (root / "data.csv").read_bytes()
+            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+
+    def test_delete_original(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docx_path = root / "belge.docx"
+            xlsx_path = root / "tablo.xlsx"
+            bad_docx_path = root / "bozuk.docx"
+
+            _create_sample_docx(docx_path)
+            _create_sample_xlsx(xlsx_path)
+            bad_docx_path.write_text("not a valid zip/docx", encoding="utf-8")
+
+            # Dry run must NOT delete any source files
+            rc_dry = cli_main([str(root), "--dry-run", "--deleteOriginal", "-q"])
+            self.assertEqual(rc_dry, 0)
+            self.assertTrue(docx_path.exists())
+            self.assertTrue(xlsx_path.exists())
+
+            # Real run deletes valid sources, preserves corrupted file on failure
+            rc = cli_main([str(root), "--deleteOriginal", "-q"])
+            self.assertEqual(rc, 1)  # bad_docx fails
+            self.assertFalse(docx_path.exists())
+            self.assertFalse(xlsx_path.exists())
+            self.assertTrue((root / "belge.txt").exists())
+            self.assertTrue((root / "tablo.csv").exists())
+            self.assertTrue(bad_docx_path.exists())
+            self.assertFalse((root / "bozuk.txt").exists())
+
+    def test_source_code_formats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "KAYIT.LF").write_bytes("A          R REC\r\nA            AD         10A\r\n".encode("utf-8"))
+            (root / "ISLEM.RPG").write_bytes("C                   EVAL      X = 'ĞÜŞİÖÇ'\r\n".encode("cp1254"))
+            (root / "BASLAT.CLP").write_bytes("PGM\n             CALL       PGM(ISLEM)\nENDPGM\n".encode("utf-8"))
+            (root / "Main.java").write_text("public class Main {\n    // Türkçe yorum: şğü\n}\n", encoding="utf-8")
+
+            rc = cli_main([str(root), "-q"])
+            self.assertEqual(rc, 0)
+
+            self.assertIn("R REC", (root / "KAYIT.txt").read_text(encoding="utf-8"))
+            self.assertIn("ĞÜŞİÖÇ", (root / "ISLEM.txt").read_text(encoding="utf-8"))
+            self.assertIn("CALL       PGM(ISLEM)", (root / "BASLAT.txt").read_text(encoding="utf-8"))
+            self.assertIn("Türkçe yorum: şğü", (root / "Main.txt").read_text(encoding="utf-8"))
+
+    def test_msg_conversion(self) -> None:
+        self.assertIn(".msg", SUPPORTED_TEXT_EXTS)
+
+        fake_msg = MagicMock()
+        fake_msg.subject = "Toplantı Özeti"
+        fake_msg.sender = "ali@example.com"
+        fake_msg.to = "veli@example.com"
+        fake_msg.cc = "ekip@example.com"
+        fake_msg.date = "2026-12-08 10:00"
+        fake_msg.attachments = [SimpleNamespace(longFilename="rapor.pdf", shortFilename=None, name=None)]
+        fake_msg.body = "Merhaba,\r\nEkli dosyayı inceleyiniz."
+        fake_msg.htmlBody = None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            msg_path = Path(tmp) / "mail.msg"
+            msg_path.write_bytes(b"placeholder")
+
+            with patch("extract_msg.Message", return_value=fake_msg) as mock_cls:
+                rc = cli_main([str(msg_path), "-q"])
+                self.assertEqual(rc, 0)
+                mock_cls.assert_called_once_with(str(msg_path.resolve()))
+                fake_msg.close.assert_called_once()
+
+            txt = (Path(tmp) / "mail.txt").read_text(encoding="utf-8")
+            self.assertIn("Subject: Toplantı Özeti", txt)
+            self.assertIn("From: ali@example.com", txt)
+            self.assertIn("To: veli@example.com", txt)
+            self.assertIn("CC: ekip@example.com", txt)
+            self.assertIn("Attachments: rapor.pdf", txt)
+            self.assertIn("---\n\nMerhaba,\nEkli dosyayı inceleyiniz.", txt)
+
+            # Verify HTML fallback when plain body is empty
+            fake_html_msg = MagicMock()
+            fake_html_msg.subject = "HTML Mail"
+            fake_html_msg.sender = "a@b.com"
+            fake_html_msg.to = "c@d.com"
+            fake_html_msg.cc = None
+            fake_html_msg.date = None
+            fake_html_msg.attachments = []
+            fake_html_msg.body = ""
+            fake_html_msg.htmlBody = b"<html><body><p>Selam <b>D\xc3\xbcnya</b></p></body></html>"
+
+            with patch("extract_msg.Message", return_value=fake_html_msg):
+                out_text = convert_msg(msg_path)
+            fake_html_msg.close.assert_called_once()
+            self.assertIn("Selam Dünya", out_text)
+
+    def test_gui_argv_builder(self) -> None:
+        with self.assertRaises(ValueError):
+            build_argv_from_state("")
+
+        argv_min = build_argv_from_state(r' "C:\Docs" ')
+        self.assertEqual(argv_min, [r"C:\Docs"])
+
+        argv_full = build_argv_from_state(
+            raw_inputs=r"C:\Docs\a.docx ; C:\Docs\b.xlsx",
+            output_dir=r" C:\Out ",
+            recursive=True,
+            skip_existing=True,
+            bom=True,
+            delete_original=True,
+            dry_run=True,
+            quiet=True,
+            ext_filter="docx,xlsx",
+            workers=4,
+        )
+        self.assertEqual(
+            argv_full,
+            [
+                r"C:\Docs\a.docx",
+                r"C:\Docs\b.xlsx",
+                "-r",
+                "-o",
+                r"C:\Out",
+                "-w",
+                "4",
+                "--ext",
+                "docx,xlsx",
+                "--skip-existing",
+                "--bom",
+                "--deleteOriginal",
+                "--dry-run",
+                "-q",
+            ],
+        )
+
+    def test_cli_launches_gui_when_no_args_or_flag(self) -> None:
+        with patch("doc2txt.gui.launch_gui", return_value=0) as mock_gui:
+            rc_empty = cli_main([])
+            self.assertEqual(rc_empty, 0)
+            self.assertEqual(mock_gui.call_count, 1)
+
+            rc_flag = cli_main(["C:\\Docs", "-r", "--gui"])
+            self.assertEqual(rc_flag, 0)
+            self.assertEqual(mock_gui.call_count, 2)
+            passed_args = mock_gui.call_args.kwargs["initial_args"]
+            self.assertEqual(passed_args.inputs, ["C:\\Docs"])
+            self.assertTrue(passed_args.recursive)
+
+        # Providing a path without --gui continues to run CLI directly
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("doc2txt.gui.launch_gui") as mock_gui:
+                rc_cli = cli_main([tmp, "-q"])
+                self.assertEqual(rc_cli, 0)
+                mock_gui.assert_not_called()
+
+    def test_cmd_entrypoints(self) -> None:
+        proc = subprocess.run(
+            ["cmd", "/c", "d2t", "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("1.0.0", proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
