@@ -42,6 +42,13 @@ pip install doc2txt-1.2.0-py3-none-any.whl
 
 Bu repo, yapay zekâ ajanlarının ikili/eski/CP1254 dosyaları (`--stdout`, `--json`, `--list-exts` ile) güvenli ve tek komutta okuyabilmesi için hazır `SKILL.md` paketini içerir: [skills/doc2txt-flatten/SKILL.md](skills/doc2txt-flatten/SKILL.md).
 
+### Neden AI Ajanlar İçin Avantajlı?
+
+- **Doğrudan okunamayan dosyaları tek komutta açar:** Modellerin yerel `read_file` ile okuyamadığı ikili Ofis (`.docx`/`.xlsx`/`.xlsb`/`.pptx`), e-posta (`.msg`/`.eml`), `.dll` ve CP1254 kodlamalı IBM i (`.PF`/`.LF`/`.RPGLE`/`.CLLE`) dosyaları için her seferinde sıfırdan Python script'i yazma ve kütüphane arama maliyetini ortadan kaldırır.
+- **Hız ve token tasarrufu:** Karışık klasörleri tek seferde UTF-8 `.txt`/`.csv` haline düzleştirir (`flatten`); ajanlar tüm dosyaları bağlam penceresine doldurmak yerine `rg` / metin aramasıyla yalnızca ilgili satırları okur.
+- **Güvenli `.dll` analizi:** İkili dosyayı hiç çalıştırmadan statik PE + `.NET` (namespace/sınıf/metot, export/import, string) özeti üretir.
+- **Ajan dostu arayüz ve güvenlik korkulukları:** Tek dosya okumada `--stdout` (geçici dosya oluşturmadan), toplu işlemlerde `--json` (yapısal çıktı) ve `--list-exts` sunar; `SKILL.md` kuralları `--deleteOriginal` kullanımını yasaklayarak orijinal dosyaları korur.
+
 - Kurulum paketi üzerinden hem `~/.agents/skills/` hem `~/.claude/skills/` dizinlerine otomatik kopyalamak için:
 
 ```powershell
