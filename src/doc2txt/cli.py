@@ -102,9 +102,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="doc2txt",
         description=(
-            "Convert Office documents, source files, and emails (.docx, .pptx, .odt, .odp, "
-            ".rtf, .pdf, .doc, .ppt, .lf, .rpg, .clp, .java, .msg) to .txt and spreadsheets "
-            "(.xlsx, .xlsm, .xls, .ods) to .csv."
+            "Convert Office/web documents (.docx, .docm, .dotx, .dotm, .odt, .ott, .rtf, .pdf, "
+            ".html, .htm, .mht, .mhtml, .epub, .doc, .dot), presentations (.pptx, .pptm, .ppsx, "
+            ".ppsm, .potx, .potm, .odp, .otp, .ppt, .pps, .pot), emails (.msg, .oft, .eml), and "
+            "IBM i / JVM / enterprise source files (.lf, .pf, .dspf, .prtf, .rpg, .rpgle, "
+            ".sqlrpgle, .clp, .clle, .cbl, .java, .sql, .xml, ...) to .txt, and spreadsheets "
+            "(.xlsx, .xlsm, .xltx, .xltm, .xls, .xlt, .xlsb, .ods, .ots, .tsv) to .csv."
         ),
         epilog=(
             "Examples:\n"

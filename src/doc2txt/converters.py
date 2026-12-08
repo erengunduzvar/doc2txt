@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import csv
+import email.parser
+import email.policy
 import html
+import io
+import posixpath
 import re
 import subprocess
 import sys
@@ -11,26 +15,78 @@ import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-SUPPORTED_TEXT_EXTS = {
-    ".docx",
-    ".odt",
-    ".rtf",
-    ".pdf",
-    ".pptx",
-    ".odp",
-    ".doc",
-    ".ppt",
+LEGACY_COM_EXTS = {".doc", ".dot", ".ppt", ".pps", ".pot"}
+
+SOURCE_TEXT_EXTS = {
     ".lf",
     ".rpg",
     ".clp",
     ".java",
-    ".msg",
+    ".pf",
+    ".dspf",
+    ".prtf",
+    ".dds",
+    ".icff",
+    ".rpgle",
+    ".sqlrpgle",
+    ".sqlrpg",
+    ".rpg38",
+    ".rpg36",
+    ".bnd",
+    ".bnddir",
+    ".clle",
+    ".cl",
+    ".cbl",
+    ".cob",
+    ".cblle",
+    ".sqlcblle",
+    ".cpy",
+    ".sql",
+    ".jsp",
+    ".jspx",
+    ".kt",
+    ".kts",
+    ".groovy",
+    ".scala",
+    ".properties",
+    ".xml",
+    ".xsd",
+    ".xsl",
+    ".xslt",
+    ".wsdl",
 }
-SUPPORTED_SHEET_EXTS = {".xlsx", ".xlsm", ".xls", ".ods"}
-SUPPORTED_EXTS = SUPPORTED_TEXT_EXTS | SUPPORTED_SHEET_EXTS
-LEGACY_COM_EXTS = {".doc", ".ppt"}
+
+_WORD_CONTENT_TYPE_REPLACEMENTS = {
+    b"application/vnd.ms-word.document.macroEnabled.main+xml": (
+        b"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+    ),
+    b"application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml": (
+        b"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+    ),
+    b"application/vnd.ms-word.template.macroEnabledTemplate.main+xml": (
+        b"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+    ),
+    b"application/vnd.ms-word.template.macroEnabled.main+xml": (
+        b"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+    ),
+}
+
+_PPT_CONTENT_TYPE_REPLACEMENTS = {
+    b"application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml": (
+        b"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+    ),
+    b"application/vnd.ms-powerpoint.slideshow.macroEnabled.main+xml": (
+        b"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+    ),
+    b"application/vnd.openxmlformats-officedocument.presentationml.template.main+xml": (
+        b"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+    ),
+    b"application/vnd.ms-powerpoint.template.macroEnabled.main+xml": (
+        b"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+    ),
+}
 
 _ODF_NS = {
     "office": "urn:oasis:names:tc:opendocument:xmlns:office:1.0",
@@ -104,15 +160,35 @@ def _read_odf_content_xml(src: Path) -> ET.Element:
     return ET.fromstring(data)
 
 
+def _open_ooxml_as_stream(src: Path, replacements: dict[bytes, bytes]) -> io.BytesIO:
+    """Copy an OOXML zip archive into memory while normalizing main part content types."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "[Content_Types].xml":
+                for old_ct, new_ct in replacements.items():
+                    data = data.replace(old_ct, new_ct)
+            zout.writestr(item, data)
+    buf.seek(0)
+    return buf
+
+
 def convert_docx(src: Path) -> str:
-    """Extract paragraphs and tables in document order from a .docx file."""
+    """Extract paragraphs and tables in document order from Word OOXML files (.docx/.docm/.dotx/.dotm)."""
     from docx import Document
     from docx.oxml.table import CT_Tbl
     from docx.oxml.text.paragraph import CT_P
     from docx.table import Table
     from docx.text.paragraph import Paragraph
 
-    doc = Document(str(src))
+    if src.suffix.lower() in {".docm", ".dotx", ".dotm"}:
+        doc = Document(_open_ooxml_as_stream(src, _WORD_CONTENT_TYPE_REPLACEMENTS))
+    else:
+        try:
+            doc = Document(str(src))
+        except ValueError:
+            doc = Document(_open_ooxml_as_stream(src, _WORD_CONTENT_TYPE_REPLACEMENTS))
     lines: list[str] = []
 
     for child in doc.element.body.iterchildren():
@@ -129,10 +205,16 @@ def convert_docx(src: Path) -> str:
 
 
 def convert_pptx(src: Path) -> str:
-    """Extract slide text, tables, and speaker notes from a .pptx file."""
+    """Extract slide text, tables, and speaker notes from PowerPoint OOXML files."""
     from pptx import Presentation
 
-    prs = Presentation(str(src))
+    if src.suffix.lower() in {".ppsx", ".ppsm", ".potx", ".potm"}:
+        prs = Presentation(_open_ooxml_as_stream(src, _PPT_CONTENT_TYPE_REPLACEMENTS))
+    else:
+        try:
+            prs = Presentation(str(src))
+        except ValueError:
+            prs = Presentation(_open_ooxml_as_stream(src, _PPT_CONTENT_TYPE_REPLACEMENTS))
     sections: list[str] = []
 
     for idx, slide in enumerate(prs.slides, start=1):
@@ -238,7 +320,7 @@ def convert_legacy_com(src: Path) -> str:
     ext = src.suffix.lower()
     abs_path = str(src.resolve()).replace("'", "''")
 
-    if ext == ".doc":
+    if ext in (".doc", ".dot"):
         ps_script = f"""
 $ErrorActionPreference = 'Stop'
 $word = $null
@@ -256,7 +338,7 @@ try {{
     if ($word -ne $null) {{ $word.Quit() }}
 }}
 """
-    elif ext == ".ppt":
+    elif ext in (".ppt", ".pps", ".pot"):
         ps_script = f"""
 $ErrorActionPreference = 'Stop'
 $ppt = $null
@@ -319,9 +401,8 @@ def _html_to_text(raw_html: str | bytes) -> str:
     return text.strip()
 
 
-def convert_source_text(src: Path) -> str:
-    """Decode plain-text source files (.lf, .rpg, .clp, .java) to UTF-8 text."""
-    raw = src.read_bytes()
+def _decode_text_bytes(raw: bytes) -> str:
+    """Decode raw bytes trying UTF-8 (with BOM), CP1254, and Latin-1."""
     decoded: str | None = None
     for encoding in ("utf-8-sig", "utf-8", "cp1254", "latin-1"):
         try:
@@ -331,7 +412,150 @@ def convert_source_text(src: Path) -> str:
             continue
     if decoded is None:
         decoded = raw.decode("utf-8", errors="replace")
-    return decoded.replace("\r\n", "\n").replace("\r", "\n").rstrip()
+    return decoded.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def convert_source_text(src: Path) -> str:
+    """Decode plain-text source and definition files to UTF-8 text."""
+    return _decode_text_bytes(src.read_bytes()).rstrip()
+
+
+def convert_html(src: Path) -> str:
+    """Extract readable plain text from an HTML file."""
+    return _html_to_text(_decode_text_bytes(src.read_bytes()))
+
+
+def convert_mhtml(src: Path) -> str:
+    """Extract readable text from an MHTML/MHT web archive."""
+    msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(src.read_bytes())
+    html_parts: list[str] = []
+    plain_parts: list[str] = []
+
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        ctype = part.get_content_type()
+        if ctype not in ("text/html", "text/plain"):
+            continue
+        try:
+            content = part.get_content()
+        except Exception:  # noqa: BLE001
+            payload = part.get_payload(decode=True)
+            content = _decode_text_bytes(payload) if isinstance(payload, bytes) else ""
+        if not isinstance(content, str):
+            continue
+        if ctype == "text/html":
+            extracted = _html_to_text(content)
+            if extracted:
+                html_parts.append(extracted)
+        elif content.strip():
+            plain_parts.append(content.strip())
+
+    chosen = html_parts or plain_parts
+    return "\n\n".join(chosen).strip()
+
+
+def convert_epub(src: Path) -> str:
+    """Extract chapter text in spine reading order from an .epub e-book."""
+    with zipfile.ZipFile(src, "r") as zf:
+        names = set(zf.namelist())
+        ordered_paths: list[str] = []
+
+        if "META-INF/container.xml" in names:
+            try:
+                container_root = ET.fromstring(zf.read("META-INF/container.xml"))
+                rootfile = container_root.find(".//{*}rootfile")
+                opf_path = rootfile.attrib.get("full-path", "") if rootfile is not None else ""
+                if opf_path and opf_path in names:
+                    opf_root = ET.fromstring(zf.read(opf_path))
+                    opf_dir = posixpath.dirname(opf_path)
+                    manifest: dict[str, str] = {}
+                    for item in opf_root.findall(".//{*}manifest/{*}item"):
+                        item_id = item.attrib.get("id")
+                        href = item.attrib.get("href")
+                        media = item.attrib.get("media-type", "")
+                        if item_id and href and ("html" in media or href.lower().endswith((".xhtml", ".html", ".htm"))):
+                            full = posixpath.normpath(posixpath.join(opf_dir, href)) if opf_dir else href
+                            manifest[item_id] = full
+                    for itemref in opf_root.findall(".//{*}spine/{*}itemref"):
+                        idref = itemref.attrib.get("idref")
+                        if idref and idref in manifest and manifest[idref] in names:
+                            ordered_paths.append(manifest[idref])
+            except ET.ParseError:
+                ordered_paths = []
+
+        if not ordered_paths:
+            ordered_paths = sorted(
+                n
+                for n in names
+                if not n.startswith("META-INF/")
+                and n.lower().endswith((".xhtml", ".html", ".htm"))
+            )
+
+        chapters: list[str] = []
+        for path in ordered_paths:
+            text = _html_to_text(_decode_text_bytes(zf.read(path)))
+            if text:
+                chapters.append(text)
+        return "\n\n".join(chapters).strip()
+
+
+def _extract_email_part_text(part: Any) -> str:
+    """Decode text payload from an email.message.EmailMessage part."""
+    try:
+        content = part.get_content()
+        if isinstance(content, str):
+            return content
+    except Exception:  # noqa: BLE001
+        pass
+    payload = part.get_payload(decode=True)
+    if isinstance(payload, bytes):
+        return _decode_text_bytes(payload)
+    return ""
+
+
+def convert_eml(src: Path) -> str:
+    """Extract headers, attachment names, and body from a standard .eml email."""
+    msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(src.read_bytes())
+
+    headers: list[str] = []
+    for label, key in (
+        ("Subject", "Subject"),
+        ("From", "From"),
+        ("To", "To"),
+        ("CC", "Cc"),
+        ("Date", "Date"),
+    ):
+        value = msg.get(key)
+        text_val = str(value).strip() if value is not None else ""
+        if text_val:
+            headers.append(f"{label}: {text_val}")
+
+    att_names: list[str] = []
+    for att in msg.iter_attachments():
+        filename = att.get_filename()
+        if filename:
+            att_names.append(str(filename).strip())
+    if att_names:
+        headers.append(f"Attachments: {', '.join(att_names)}")
+
+    body = ""
+    plain_part = msg.get_body(preferencelist=("plain",))
+    if plain_part is not None:
+        body = _extract_email_part_text(plain_part).replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not body:
+        html_part = msg.get_body(preferencelist=("html",))
+        if html_part is not None:
+            body = _html_to_text(_extract_email_part_text(html_part))
+
+    parts: list[str] = []
+    if headers:
+        parts.append("\n".join(headers))
+    if body:
+        if parts:
+            parts.append("---")
+        parts.append(body)
+    return "\n\n".join(parts).strip()
 
 
 def convert_msg(src: Path) -> str:
@@ -475,28 +699,84 @@ def convert_ods(src: Path) -> list[tuple[str, list[list[str]]]]:
     return sheets
 
 
+def convert_xlsb(src: Path) -> list[tuple[str, list[list[str]]]]:
+    """Extract all sheets and rows from a binary Excel .xlsb workbook."""
+    from pyxlsb import open_workbook
+
+    sheets: list[tuple[str, list[list[str]]]] = []
+    with open_workbook(str(src)) as wb:
+        for name in wb.sheets:
+            rows: list[list[str]] = []
+            with wb.get_sheet(name) as ws:
+                for raw_row in ws.rows():
+                    row = _trim_empty_trailing_cells([_cell_to_str(cell.v) for cell in raw_row])
+                    rows.append(row)
+            while rows and not rows[-1]:
+                rows.pop()
+            sheets.append((name, rows))
+    return sheets
+
+
+def convert_tsv(src: Path) -> list[tuple[str, list[list[str]]]]:
+    """Parse a tab-separated .tsv file into rows for CSV export."""
+    text = _decode_text_bytes(src.read_bytes())
+    rows: list[list[str]] = []
+    for raw_row in csv.reader(io.StringIO(text), delimiter="\t"):
+        rows.append(_trim_empty_trailing_cells(list(raw_row)))
+    while rows and not rows[-1]:
+        rows.pop()
+    return [(src.stem, rows)]
+
+
 TEXT_CONVERTERS = {
     ".docx": convert_docx,
+    ".docm": convert_docx,
+    ".dotx": convert_docx,
+    ".dotm": convert_docx,
     ".pptx": convert_pptx,
+    ".pptm": convert_pptx,
+    ".ppsx": convert_pptx,
+    ".ppsm": convert_pptx,
+    ".potx": convert_pptx,
+    ".potm": convert_pptx,
     ".odt": convert_odt,
+    ".ott": convert_odt,
     ".odp": convert_odp,
+    ".otp": convert_odp,
     ".rtf": convert_rtf,
     ".pdf": convert_pdf,
+    ".html": convert_html,
+    ".htm": convert_html,
+    ".mht": convert_mhtml,
+    ".mhtml": convert_mhtml,
+    ".epub": convert_epub,
     ".doc": convert_legacy_com,
+    ".dot": convert_legacy_com,
     ".ppt": convert_legacy_com,
-    ".lf": convert_source_text,
-    ".rpg": convert_source_text,
-    ".clp": convert_source_text,
-    ".java": convert_source_text,
+    ".pps": convert_legacy_com,
+    ".pot": convert_legacy_com,
     ".msg": convert_msg,
+    ".oft": convert_msg,
+    ".eml": convert_eml,
+    **{ext: convert_source_text for ext in SOURCE_TEXT_EXTS},
 }
 
 SHEET_CONVERTERS = {
     ".xlsx": convert_xlsx,
     ".xlsm": convert_xlsx,
+    ".xltx": convert_xlsx,
+    ".xltm": convert_xlsx,
     ".xls": convert_xls,
+    ".xlt": convert_xls,
+    ".xlsb": convert_xlsb,
     ".ods": convert_ods,
+    ".ots": convert_ods,
+    ".tsv": convert_tsv,
 }
+
+SUPPORTED_TEXT_EXTS = set(TEXT_CONVERTERS)
+SUPPORTED_SHEET_EXTS = set(SHEET_CONVERTERS)
+SUPPORTED_EXTS = SUPPORTED_TEXT_EXTS | SUPPORTED_SHEET_EXTS
 
 
 def planned_output_dir(src: Path, out_dir: Path | None, base_root: Path | None = None) -> Path:

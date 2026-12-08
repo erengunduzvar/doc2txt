@@ -4,11 +4,16 @@ Ofis belgelerini ve alternatif formatları hızlıca `.txt` dosyasına, tablolar
 
 ## Desteklenen Formatlar
 
-- **Metin / Belge -> `.txt` (UTF-8)**: `.docx`, `.odt`, `.rtf`, `.pdf`, `.doc` *(Windows Office COM)*
-- **Sunum -> `.txt` (UTF-8)**: `.pptx`, `.odp`, `.ppt` *(Windows Office COM)*
-- **Kaynak Kod / Tanım -> `.txt` (UTF-8)**: `.lf`, `.rpg`, `.clp`, `.java` *(büyük/küçük harf duyarsız, ör. `.LF`, `.RPG`, `.CLP`)*
-- **E-posta -> `.txt` (UTF-8)**: `.msg` *(Outlook e-posta başlıkları, ek dosya adları ve gövde metni)*
-- **Hesap Tablosu -> `.csv` (UTF-8 / `--bom`)**: `.xlsx`, `.xlsm`, `.xls`, `.ods`
+- **Metin / Belge / Web -> `.txt` (UTF-8)**: `.docx`, `.docm`, `.dotx`, `.dotm`, `.odt`, `.ott`, `.rtf`, `.pdf`, `.html`, `.htm`, `.mht`, `.mhtml`, `.epub`, `.doc`, `.dot` *(Windows Office COM)*
+- **Sunum -> `.txt` (UTF-8)**: `.pptx`, `.pptm`, `.ppsx`, `.ppsm`, `.potx`, `.potm`, `.odp`, `.otp`, `.ppt`, `.pps`, `.pot` *(Windows Office COM)*
+- **E-posta -> `.txt` (UTF-8)**: `.msg`, `.oft` *(Outlook)*, `.eml` *(RFC 822 standart e-posta)*
+- **Kaynak Kod / Tanım -> `.txt` (UTF-8, büyük/küçük harf duyarsız)**:
+  - IBM i / AS/400 DDS & DB: `.lf`, `.pf`, `.dspf`, `.prtf`, `.dds`, `.icff`
+  - IBM i / AS/400 RPG & ILE: `.rpg`, `.rpgle`, `.sqlrpgle`, `.sqlrpg`, `.rpg38`, `.rpg36`, `.bnd`, `.bnddir`
+  - IBM i / AS/400 CL: `.clp`, `.clle`, `.cl`
+  - COBOL / Mainframe: `.cbl`, `.cob`, `.cblle`, `.sqlcblle`, `.cpy`
+  - JVM / SQL / Web-XML Tanımları: `.java`, `.sql`, `.jsp`, `.jspx`, `.kt`, `.kts`, `.groovy`, `.scala`, `.properties`, `.xml`, `.xsd`, `.xsl`, `.xslt`, `.wsdl`
+- **Hesap Tablosu -> `.csv` (UTF-8 / `--bom`)**: `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xls`, `.xlt`, `.xlsb`, `.ods`, `.ots`, `.tsv`
   - Tek sayfalı dosyalar: `<dosya>.csv`
   - Çok sayfalı dosyalar: `<dosya>__<sayfa_adı>.csv`
 

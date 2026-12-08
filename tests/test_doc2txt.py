@@ -12,7 +12,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from doc2txt.cli import main as cli_main
-from doc2txt.converters import SUPPORTED_TEXT_EXTS, convert_msg
+from doc2txt.converters import (
+    LEGACY_COM_EXTS,
+    SHEET_CONVERTERS,
+    SUPPORTED_SHEET_EXTS,
+    SUPPORTED_TEXT_EXTS,
+    TEXT_CONVERTERS,
+    convert_msg,
+)
 from doc2txt.gui import build_argv_from_state
 
 
@@ -437,6 +444,234 @@ class Doc2TxtTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertIn("1.0.0", proc.stdout)
+
+    def test_webview_bridge_exposes_no_public_non_callable_attrs(self) -> None:
+        from doc2txt.gui import _WebViewBridge
+
+        bridge = _WebViewBridge()
+        bridge._window = object()
+        non_callable_public = [
+            name
+            for name in dir(bridge)
+            if not name.startswith("_") and not callable(getattr(bridge, name))
+        ]
+        self.assertEqual(non_callable_public, [])
+
+    def test_extension_registry_consistency(self) -> None:
+        self.assertEqual(SUPPORTED_TEXT_EXTS, set(TEXT_CONVERTERS))
+        self.assertEqual(SUPPORTED_SHEET_EXTS, set(SHEET_CONVERTERS))
+        self.assertTrue(LEGACY_COM_EXTS <= SUPPORTED_TEXT_EXTS)
+        self.assertIn(".oft", SUPPORTED_TEXT_EXTS)
+
+    def test_ooxml_and_odf_variant_formats(self) -> None:
+        from docx import Document
+        from openpyxl import Workbook
+        from pptx import Presentation
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # .docm with macro-enabled Word content type
+            docx_src = root / "base.docx"
+            doc = Document()
+            doc.add_paragraph("Makro Belgeleri ĞÜŞİÖÇ")
+            doc.save(str(docx_src))
+            docm_path = root / "makro.docm"
+            with zipfile.ZipFile(docx_src, "r") as zin, zipfile.ZipFile(docm_path, "w") as zout:
+                for item in zin.infolist():
+                    data = zin.read(item.filename)
+                    if item.filename == "[Content_Types].xml":
+                        data = data.replace(
+                            b"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                            b"application/vnd.ms-word.document.macroEnabled.main+xml",
+                        )
+                    zout.writestr(item, data)
+            docx_src.unlink()
+
+            # .ppsx with slideshow PowerPoint content type
+            pptx_src = root / "base.pptx"
+            prs = Presentation()
+            slide = prs.slides.add_slide(prs.slide_layouts[1])
+            slide.shapes.title.text = "Gösteri Başlığı"
+            prs.save(str(pptx_src))
+            ppsx_path = root / "gosteri.ppsx"
+            with zipfile.ZipFile(pptx_src, "r") as zin, zipfile.ZipFile(ppsx_path, "w") as zout:
+                for item in zin.infolist():
+                    data = zin.read(item.filename)
+                    if item.filename == "[Content_Types].xml":
+                        data = data.replace(
+                            b"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+                            b"application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml",
+                        )
+                    zout.writestr(item, data)
+            pptx_src.unlink()
+
+            # .xltx template
+            wb = Workbook()
+            ws = wb.active
+            ws.append(["Kolon1", "Kolon2"])
+            ws.append(["Veri", 42])
+            wb.save(str(root / "sablon.xltx"))
+
+            # .ott / .otp / .ots OpenDocument templates
+            with zipfile.ZipFile(root / "yazi.ott", "w") as zf:
+                zf.writestr(
+                    "content.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+                    'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+                    "<office:body><office:text><text:p>OTT Şablon</text:p></office:text></office:body>"
+                    "</office:document-content>",
+                )
+            with zipfile.ZipFile(root / "sunum.otp", "w") as zf:
+                zf.writestr(
+                    "content.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+                    'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" '
+                    'xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0">'
+                    "<office:body><office:presentation><draw:page><text:p>OTP Slayt</text:p></draw:page>"
+                    "</office:presentation></office:body></office:document-content>",
+                )
+            with zipfile.ZipFile(root / "tablo.ots", "w") as zf:
+                zf.writestr(
+                    "content.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+                    'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" '
+                    'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">'
+                    '<office:body><office:spreadsheet><table:table table:name="Veri">'
+                    "<table:table-row><table:table-cell><text:p>OTS Hücre</text:p></table:table-cell></table:table-row>"
+                    "</table:table></office:spreadsheet></office:body></office:document-content>",
+                )
+
+            rc = cli_main([str(root), "-q"])
+            self.assertEqual(rc, 0)
+            self.assertIn("Makro Belgeleri ĞÜŞİÖÇ", (root / "makro.txt").read_text(encoding="utf-8"))
+            self.assertIn("Gösteri Başlığı", (root / "gosteri.txt").read_text(encoding="utf-8"))
+            self.assertIn("OTT Şablon", (root / "yazi.txt").read_text(encoding="utf-8"))
+            self.assertIn("OTP Slayt", (root / "sunum.txt").read_text(encoding="utf-8"))
+            self.assertIn("Kolon1,Kolon2", (root / "sablon.csv").read_text(encoding="utf-8"))
+            self.assertIn("OTS Hücre", (root / "tablo.csv").read_text(encoding="utf-8"))
+
+    def test_web_ebook_eml_tsv_and_xlsb_formats(self) -> None:
+        from email.message import EmailMessage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # .html
+            (root / "sayfa.html").write_text(
+                "<html><head><style>body{color:red}</style></head>"
+                "<body><h1>Başlık</h1><p>Türkçe içerik: ğüşiöç</p></body></html>",
+                encoding="utf-8",
+            )
+
+            # .mhtml
+            mht_msg = EmailMessage()
+            mht_msg["Subject"] = "Arşiv"
+            mht_msg.set_content("<html><body><p>MHTML Satırı</p></body></html>", subtype="html", charset="utf-8")
+            (root / "arsiv.mhtml").write_bytes(mht_msg.as_bytes())
+
+            # .epub
+            with zipfile.ZipFile(root / "kitap.epub", "w") as zf:
+                zf.writestr(
+                    "META-INF/container.xml",
+                    '<?xml version="1.0"?>'
+                    '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                    '<rootfiles><rootfile full-path="OEBPS/content.opf" '
+                    'media-type="application/oebps-package+xml"/></rootfiles></container>',
+                )
+                zf.writestr(
+                    "OEBPS/content.opf",
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
+                    '<manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+                    '<spine><itemref idref="c1"/></spine></package>',
+                )
+                zf.writestr(
+                    "OEBPS/ch1.xhtml",
+                    "<html><body><h2>Bölüm 1</h2><p>EPUB Metni</p></body></html>",
+                )
+
+            # .eml (multipart with Turkish UTF-8 body + attachment)
+            eml_msg = EmailMessage()
+            eml_msg["Subject"] = "Rapor Gönderimi"
+            eml_msg["From"] = "ayse@example.com"
+            eml_msg["To"] = "fatma@example.com"
+            eml_msg["Cc"] = "yonetim@example.com"
+            eml_msg["Date"] = "Tue, 08 Dec 2026 12:00:00 +0300"
+            eml_msg.set_content("Merhaba,\nEML gövde metni: ĞÜŞİÖÇ.", charset="utf-8")
+            eml_msg.add_attachment(b"abc", maintype="application", subtype="octet-stream", filename="ek.pdf")
+            (root / "iletisim.eml").write_bytes(eml_msg.as_bytes())
+
+            # .tsv -> .csv
+            (root / "liste.tsv").write_text("Ad\tŞehir\nAli\tİzmir\n", encoding="utf-8")
+
+            rc = cli_main([str(root), "-q"])
+            self.assertEqual(rc, 0)
+
+            self.assertIn("Türkçe içerik: ğüşiöç", (root / "sayfa.txt").read_text(encoding="utf-8"))
+            self.assertIn("MHTML Satırı", (root / "arsiv.txt").read_text(encoding="utf-8"))
+            epub_txt = (root / "kitap.txt").read_text(encoding="utf-8")
+            self.assertIn("Bölüm 1", epub_txt)
+            self.assertIn("EPUB Metni", epub_txt)
+
+            eml_txt = (root / "iletisim.txt").read_text(encoding="utf-8")
+            self.assertIn("Subject: Rapor Gönderimi", eml_txt)
+            self.assertIn("Attachments: ek.pdf", eml_txt)
+            self.assertIn("EML gövde metni: ĞÜŞİÖÇ.", eml_txt)
+
+            tsv_csv = (root / "liste.csv").read_text(encoding="utf-8")
+            self.assertIn("Ad,Şehir", tsv_csv)
+            self.assertIn("Ali,İzmir", tsv_csv)
+
+            # .xlsb via mocked pyxlsb.open_workbook
+            xlsb_path = root / "ikili.xlsb"
+            xlsb_path.write_bytes(b"placeholder")
+            fake_sheet = MagicMock()
+            fake_sheet.__enter__.return_value = fake_sheet
+            fake_sheet.rows.return_value = [
+                [SimpleNamespace(v="Urun"), SimpleNamespace(v="Adet")],
+                [SimpleNamespace(v="Kalem"), SimpleNamespace(v=15)],
+            ]
+            fake_wb = MagicMock()
+            fake_wb.__enter__.return_value = fake_wb
+            fake_wb.sheets = ["Stok"]
+            fake_wb.get_sheet.return_value = fake_sheet
+
+            with patch("pyxlsb.open_workbook", return_value=fake_wb):
+                rc_xlsb = cli_main([str(xlsb_path), "-q"])
+            self.assertEqual(rc_xlsb, 0)
+            xlsb_csv = (root / "ikili.csv").read_text(encoding="utf-8")
+            self.assertIn("Urun,Adet", xlsb_csv)
+            self.assertIn("Kalem,15", xlsb_csv)
+
+    def test_expanded_ibmi_and_enterprise_source_formats(self) -> None:
+        samples = {
+            "MUSTERI.PF": "A          R MUSTREC\r\nA            AD         30A\r\n".encode("utf-8"),
+            "EKRAN.DSPF": "A          R EKRAN1\r\n".encode("utf-8"),
+            "RAPOR.PRTF": "A          R BASLIK\r\n".encode("utf-8"),
+            "PROGRAM.RPGLE": "dcl-s msg char(20) inz('ĞÜŞİÖÇ');\r\n".encode("cp1254"),
+            "SORGU.SQLRPGLE": "EXEC SQL SELECT * FROM MUSTERI;\r\n".encode("utf-8"),
+            "KURULUM.CLLE": "PGM\nCALL PGM(PROGRAM)\nENDPGM\n".encode("utf-8"),
+            "HESAP.CBL": "IDENTIFICATION DIVISION.\nPROGRAM-ID. HESAP.\n".encode("utf-8"),
+            "schema.sql": "SELECT 'ŞĞÜ' FROM DUAL;\n".encode("utf-8"),
+            "app.properties": "app.title=Yönetim\n".encode("utf-8"),
+            "config.xml": "<config><name>Türkçe</name></config>\n".encode("utf-8"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for fname, data in samples.items():
+                (root / fname).write_bytes(data)
+
+            rc = cli_main([str(root), "-q"])
+            self.assertEqual(rc, 0)
+            self.assertIn("MUSTREC", (root / "MUSTERI.txt").read_text(encoding="utf-8"))
+            self.assertIn("ĞÜŞİÖÇ", (root / "PROGRAM.txt").read_text(encoding="utf-8"))
+            self.assertIn("PROGRAM-ID. HESAP.", (root / "HESAP.txt").read_text(encoding="utf-8"))
+            self.assertIn("app.title=Yönetim", (root / "app.txt").read_text(encoding="utf-8"))
+            self.assertIn("<name>Türkçe</name>", (root / "config.txt").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
