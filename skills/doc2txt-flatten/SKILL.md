@@ -20,7 +20,7 @@ Verify `d2t` is installed before running extraction commands:
 d2t --version
 ```
 
-If `d2t` is missing, do not guess paths or improvise scripts — tell the user to install `doc2txt` from GitHub Releases (`doc2txt-*-windows-installer.zip` -> `install.bat`) or via `pip`.
+If `d2t` is missing, do not guess paths or improvise scripts — tell the user to install `doc2txt` from [GitHub Releases](https://github.com/erengunduzvar/doc2txt/releases) (`doc2txt-*-windows-installer.zip` -> `install.bat`) or via `pip install git+https://github.com/erengunduzvar/doc2txt.git`.
 
 ## 2. Guardrails (Always Follow)
 
