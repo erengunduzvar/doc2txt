@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "doc2txt"
-version = "1.1.0"
+version = "1.2.0"
 description = "Fast mass converter for Office documents and alternatives to TXT and CSV"
 readme = "README.md"
 requires-python = ">=3.10"

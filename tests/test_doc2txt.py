@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import csv
+import io
+import json
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -721,6 +724,127 @@ class Doc2TxtTests(unittest.TestCase):
             bad_dll.write_bytes(b"NOT_A_VALID_PE_FILE")
             rc_bad = cli_main([str(bad_dll), "-q"])
             self.assertEqual(rc_bad, 1)
+
+    def test_agent_cli_flags_list_exts_stdout_and_json(self) -> None:
+        from docx import Document
+        from openpyxl import Workbook
+
+        # 1. --list-exts (plain and --json)
+        buf_plain = io.StringIO()
+        with redirect_stdout(buf_plain):
+            rc_list = cli_main(["--list-exts"])
+        self.assertEqual(rc_list, 0)
+        self.assertIn(".dll", buf_plain.getvalue())
+        self.assertIn(".docx", buf_plain.getvalue())
+
+        buf_json_list = io.StringIO()
+        with redirect_stdout(buf_json_list):
+            rc_list_json = cli_main(["--list-exts", "--json"])
+        self.assertEqual(rc_list_json, 0)
+        list_data = json.loads(buf_json_list.getvalue())
+        self.assertIn(".dll", list_data["text"])
+        self.assertIn(".xlsb", list_data["sheets"])
+        self.assertIn(".docx", list_data["all"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "in"
+            src_dir.mkdir()
+
+            # Single docx
+            docx_path = src_dir / "rapor.docx"
+            doc = Document()
+            doc.add_paragraph("Stdout Test Paragrafı ĞÜŞİÖÇ")
+            doc.save(str(docx_path))
+
+            # Multi-sheet xlsx
+            xlsx_path = src_dir / "tablolar.xlsx"
+            wb = Workbook()
+            ws1 = wb.active
+            ws1.title = "Birinci"
+            ws1.append(["Ad", "Değer"])
+            ws1.append(["Kalem", 10])
+            ws2 = wb.create_sheet("İkinci")
+            ws2.append(["Kod", "Durum"])
+            ws2.append(["A1", "OK"])
+            wb.save(str(xlsx_path))
+
+            # Native DLL sample
+            native_src = next(
+                (
+                    p
+                    for p in (
+                        Path(r"C:\Windows\System32\version.dll"),
+                        Path(sys.executable).parent / "python3.dll",
+                    )
+                    if p.exists()
+                ),
+                None,
+            )
+            self.assertIsNotNone(native_src)
+            dll_path = src_dir / "ornek.dll"
+            shutil.copy2(native_src, dll_path)
+
+            # 2. --stdout on single .docx, single .dll, and multi-sheet .xlsx (no output files created)
+            buf_docx = io.StringIO()
+            with redirect_stdout(buf_docx):
+                rc_docx = cli_main([str(docx_path), "--stdout"])
+            self.assertEqual(rc_docx, 0)
+            self.assertIn("Stdout Test Paragrafı ĞÜŞİÖÇ", buf_docx.getvalue())
+            self.assertFalse((src_dir / "rapor.txt").exists())
+
+            buf_dll = io.StringIO()
+            with redirect_stdout(buf_dll):
+                rc_dll = cli_main([str(dll_path), "--stdout"])
+            self.assertEqual(rc_dll, 0)
+            self.assertIn("File: ornek.dll", buf_dll.getvalue())
+            self.assertFalse((src_dir / "ornek.txt").exists())
+
+            buf_xlsx = io.StringIO()
+            with redirect_stdout(buf_xlsx):
+                rc_xlsx = cli_main([str(xlsx_path), "--stdout"])
+            self.assertEqual(rc_xlsx, 0)
+            xlsx_out = buf_xlsx.getvalue()
+            self.assertIn("--- Sheet: Birinci ---", xlsx_out)
+            self.assertIn("Kalem,10", xlsx_out)
+            self.assertIn("--- Sheet: İkinci ---", xlsx_out)
+            self.assertIn("A1,OK", xlsx_out)
+
+            # --stdout combined with --deleteOriginal must error
+            with self.assertRaises(SystemExit) as ctx:
+                cli_main([str(docx_path), "--stdout", "--deleteOriginal"])
+            self.assertNotEqual(ctx.exception.code, 0)
+
+            # 3. --dry-run --json
+            buf_dry = io.StringIO()
+            with redirect_stdout(buf_dry):
+                rc_dry = cli_main([str(src_dir), "--dry-run", "--json"])
+            self.assertEqual(rc_dry, 0)
+            dry_data = json.loads(buf_dry.getvalue())
+            self.assertTrue(dry_data["dry_run"])
+            self.assertEqual(dry_data["count"], 3)
+
+            # 4. --json on batch conversion + empty folder
+            out_dir = root / "out"
+            buf_run = io.StringIO()
+            with redirect_stdout(buf_run):
+                rc_run = cli_main([str(src_dir), "-o", str(out_dir), "--json"])
+            self.assertEqual(rc_run, 0)
+            run_data = json.loads(buf_run.getvalue())
+            self.assertEqual(run_data["status"], "ok")
+            self.assertEqual(run_data["counts"]["converted"], 3)
+            self.assertEqual(run_data["counts"]["failed"], 0)
+            self.assertEqual(len(run_data["results"]), 3)
+
+            empty_dir = root / "empty"
+            empty_dir.mkdir()
+            buf_empty = io.StringIO()
+            with redirect_stdout(buf_empty):
+                rc_empty = cli_main([str(empty_dir), "--json"])
+            self.assertEqual(rc_empty, 0)
+            empty_data = json.loads(buf_empty.getvalue())
+            self.assertEqual(empty_data["status"], "ok")
+            self.assertEqual(empty_data["results"], [])
 
 
 if __name__ == "__main__":

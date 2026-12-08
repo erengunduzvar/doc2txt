@@ -1,6 +1,8 @@
 # doc2txt (`d2t`)
 
-Ofis belgelerini ve alternatif formatları hızlıca `.txt` dosyasına, tabloları/hesap tablolarını ise `.csv` dosyasına toplu (mass) olarak dönüştüren Windows komut satırı aracı.
+Ofis belgelerini, e-postaları, Windows `.dll` dosyalarını ve IBM i / kurumsal kaynak dosyalarını hızlıca `.txt` dosyasına, hesap tablolarını ise `.csv` dosyasına toplu (mass) olarak dönüştüren Windows komut satırı ve modern masaüstü arayüzü aracı.
+
+![doc2txt Arayüz Önizlemesi](docs/gui-preview.png)
 
 ## Desteklenen Formatlar
 
@@ -22,8 +24,8 @@ Ofis belgelerini ve alternatif formatları hızlıca `.txt` dosyasına, tablolar
 
 ### 1. Hazır Kurulum Paketi (GitHub Releases — Önerilen)
 
-1. [GitHub Releases](https://github.com/erengunduzvar/doc2txt/releases) sayfasından `doc2txt-1.1.0-windows-installer.zip` dosyasını indirin ve bir klasöre çıkarın.
-2. **`install.bat`** dosyasına çift tıklayın (veya PowerShell üzerinden `.\install.ps1` çalıştırın).
+1. [GitHub Releases](https://github.com/erengunduzvar/doc2txt/releases) sayfasından `doc2txt-1.2.0-windows-installer.zip` dosyasını indirin ve bir klasöre çıkarın.
+2. **`install.bat`** dosyasına çift tıklayın (veya PowerShell üzerinden `.\install.ps1` çalıştırın; AI agent skill'lerini de kurmak için `.\install.ps1 -InstallSkills`).
    - Sistemde Python >= 3.10 yoksa `winget` ile Python 3.12'yi otomatik kurar.
    - Edge WebView2 Runtime eksikse `winget` üzerinden kurmayı dener.
    - `%LOCALAPPDATA%\doc2txt\venv` içinde izole ortam oluşturup tüm bağımlılıkları yükler.
@@ -33,7 +35,17 @@ Ofis belgelerini ve alternatif formatları hızlıca `.txt` dosyasına, tablolar
 ### 2. Doğrudan Wheel ile Kurulum
 
 ```powershell
-pip install doc2txt-1.1.0-py3-none-any.whl
+pip install doc2txt-1.2.0-py3-none-any.whl
+```
+
+## AI Agent Skill (Claude Code / Antigravity / Gemini / Codex)
+
+Bu repo, yapay zekâ ajanlarının ikili/eski/CP1254 dosyaları (`--stdout`, `--json`, `--list-exts` ile) güvenli ve tek komutta okuyabilmesi için hazır `SKILL.md` paketini içerir: [skills/doc2txt-flatten/SKILL.md](skills/doc2txt-flatten/SKILL.md).
+
+- Kurulum paketi üzerinden hem `~/.agents/skills/` hem `~/.claude/skills/` dizinlerine otomatik kopyalamak için:
+
+```powershell
+.\install.ps1 -InstallSkills
 ```
 
 ## CMD / PowerShell Kullanımı
@@ -59,6 +71,13 @@ doc2txt . --ext docx,xlsx
 :: Tekil dosya dönüştürme
 doc2txt rapor.docx tablo.xlsx
 
+:: Dosya oluşturmadan doğrudan terminale (stdout) yazdır (AI ajanlar için ideal)
+d2t ornek.dll --stdout
+
+:: Makine-okunur JSON özet ve desteklenen uzantı listesi
+d2t "C:\Belgelerim" -r -o "C:\Ciktilar" --json
+d2t --list-exts --json
+
 :: Excel'de Türkçe karakterlerin doğru açılması için CSV'lere UTF-8 BOM ekle
 doc2txt . --bom
 
@@ -82,4 +101,7 @@ doc2txt "C:\Belgelerim" -r --deleteOriginal
 - `--dry-run`: Dönüştürmeden, işlenecek dosyaları listeler.
 - `-q, --quiet`: Sadece hataları ve özeti gösterir.
 - `--gui`: Grafik arayüz penceresini açar (hiç parametre vermeden `doc2txt` veya `d2t` yazmak da arayüzü açar).
+- `--stdout`: Dönüştürülen içeriği dosya yazmadan doğrudan standart çıktıya (`stdout`) yazar (`--deleteOriginal` ile birlikte kullanılamaz).
+- `--json`: Dönüşüm sonuçlarını, `--dry-run` listesini veya `--list-exts` çıktısını makine-okunur JSON olarak verir.
+- `--list-exts`: Desteklenen tüm dosya uzantılarını listeleyip çıkar.
 - `--version`: Sürüm bilgisini gösterir.

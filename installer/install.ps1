@@ -1,5 +1,6 @@
 param(
-    [string]$PackagePath = ""
+    [string]$PackagePath = "",
+    [switch]$InstallSkills
 )
 
 $ErrorActionPreference = "Stop"
@@ -194,7 +195,35 @@ if ($env:Path -notlike "*$binDir*") {
     $env:Path = "$binDir;$env:Path"
 }
 
-# 7. Verify installation
+# 7. Optional AI agent skill installation (-InstallSkills)
+if ($InstallSkills) {
+    $skillSrc = $null
+    foreach ($candidate in @(
+        (Join-Path $PSScriptRoot "skills\doc2txt-flatten"),
+        (Join-Path (Split-Path -Path $PSScriptRoot -Parent) "skills\doc2txt-flatten")
+    )) {
+        if (Test-Path (Join-Path $candidate "SKILL.md")) {
+            $skillSrc = $candidate
+            break
+        }
+    }
+
+    if ($skillSrc) {
+        foreach ($targetRoot in @(
+            (Join-Path $env:USERPROFILE ".agents\skills"),
+            (Join-Path $env:USERPROFILE ".claude\skills")
+        )) {
+            $destSkill = Join-Path $targetRoot "doc2txt-flatten"
+            New-Item -ItemType Directory -Path $destSkill -Force | Out-Null
+            Copy-Item -Path (Join-Path $skillSrc "*") -Destination $destSkill -Recurse -Force
+            Write-Step "AI Agent skill yuklendi: $destSkill"
+        }
+    } else {
+        Write-Warning "skills\doc2txt-flatten bulunamadi; skill kurulumu atlandi."
+    }
+}
+
+# 8. Verify installation
 $installedVer = & $venvExe --version
 if ($LASTEXITCODE -ne 0) {
     throw "Kurulum dogrulamasi basarisiz oldu."

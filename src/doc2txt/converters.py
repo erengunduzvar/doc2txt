@@ -1148,3 +1148,27 @@ def convert_file(
         return result
     except Exception as exc:  # noqa: BLE001
         return ConversionResult(source=src, status="error", error=str(exc))
+
+
+def convert_to_stdout_text(src: Path) -> str:
+    """Convert a single document or spreadsheet directly into a UTF-8 string for stdout."""
+    ext = src.suffix.lower()
+    if ext in TEXT_CONVERTERS:
+        return TEXT_CONVERTERS[ext](src)
+    if ext in SHEET_CONVERTERS:
+        sheets = SHEET_CONVERTERS[ext](src)
+        if not sheets:
+            return ""
+        multi_sheet = len(sheets) > 1
+        blocks: list[str] = []
+        for sheet_name, rows in sheets:
+            buf = io.StringIO()
+            writer = csv.writer(buf, lineterminator="\n")
+            writer.writerows(rows)
+            csv_text = buf.getvalue().rstrip("\n")
+            if multi_sheet:
+                blocks.append(f"--- Sheet: {sheet_name} ---\n{csv_text}" if csv_text else f"--- Sheet: {sheet_name} ---")
+            else:
+                blocks.append(csv_text)
+        return "\n\n".join(blocks).strip()
+    raise ValueError(f"Unsupported file extension: {ext}")

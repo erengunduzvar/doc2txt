@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -14,8 +15,11 @@ from doc2txt import __version__
 from doc2txt.converters import (
     LEGACY_COM_EXTS,
     SUPPORTED_EXTS,
+    SUPPORTED_SHEET_EXTS,
+    SUPPORTED_TEXT_EXTS,
     ConversionResult,
     convert_file,
+    convert_to_stdout_text,
 )
 
 
@@ -187,6 +191,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Open the graphical interface.",
     )
     parser.add_argument(
+        "--stdout",
+        action="store_true",
+        help="Print converted content directly to stdout without writing output files.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output (conversion, --dry-run, or --list-exts).",
+    )
+    parser.add_argument(
+        "--list-exts",
+        action="store_true",
+        help="List all supported file extensions and exit.",
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"%(prog)s {__version__}",
@@ -194,11 +213,59 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _print_supported_extensions(as_json: bool) -> int:
+    """Print supported file extensions in human-readable or JSON format."""
+    if as_json:
+        payload = {
+            "text": sorted(SUPPORTED_TEXT_EXTS),
+            "sheets": sorted(SUPPORTED_SHEET_EXTS),
+            "legacy_com": sorted(LEGACY_COM_EXTS),
+            "all": sorted(SUPPORTED_EXTS),
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"Text (-> .txt): {', '.join(sorted(SUPPORTED_TEXT_EXTS))}")
+    print(f"Spreadsheets (-> .csv): {', '.join(sorted(SUPPORTED_SHEET_EXTS))}")
+    print(f"Legacy COM (Windows Office): {', '.join(sorted(LEGACY_COM_EXTS))}")
+    print(f"Total: {len(SUPPORTED_EXTS)} extensions")
+    return 0
+
+
+def _run_stdout_mode(targets: list[tuple[Path, Path | None]], missing: list[str]) -> int:
+    """Convert targets and write extracted text/CSV directly to stdout."""
+    err_count = len(missing)
+    multi = len(targets) > 1
+    chunks: list[str] = []
+
+    for src, _ in targets:
+        try:
+            text = convert_to_stdout_text(src)
+            if multi:
+                chunks.append(f"=== {src} ===\n{text}")
+            else:
+                chunks.append(text)
+        except Exception as exc:  # noqa: BLE001
+            err_count += 1
+            print(f"[FAIL] {src}: {exc}", file=sys.stderr)
+
+    if chunks:
+        output = "\n\n".join(chunks)
+        print(output)
+    return 0 if err_count == 0 else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for doc2txt and d2t CLI commands."""
     _configure_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.list_exts:
+        return _print_supported_extensions(args.json)
+
+    if args.stdout and args.delete_original:
+        parser.error("--delete-original cannot be combined with --stdout")
 
     if args.gui or not args.inputs:
         from doc2txt.gui import launch_gui
@@ -214,10 +281,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--workers must be >= 1")
 
     targets, missing = _discover_targets(args.inputs, args.recursive, allowed_exts)
-    for m in missing:
-        print(f"[ERROR] Path not found: {m}", file=sys.stderr)
+    if not args.json:
+        for m in missing:
+            print(f"[ERROR] Path not found: {m}", file=sys.stderr)
 
     if not targets:
+        if args.json:
+            payload = {
+                "status": "error" if missing else "ok",
+                "elapsed_seconds": 0.0,
+                "counts": {
+                    "converted": 0,
+                    "skipped": 0,
+                    "failed": 0,
+                    "deleted": 0,
+                    "missing": len(missing),
+                },
+                "missing": missing,
+                "results": [],
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 1 if missing else 0
         if missing:
             return 1
         if not args.quiet:
@@ -227,11 +311,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     out_dir = args.output.expanduser().resolve() if args.output else None
 
     if args.dry_run:
+        if args.json:
+            payload = {
+                "status": "error" if missing else "ok",
+                "dry_run": True,
+                "count": len(targets),
+                "missing": missing,
+                "files": [str(src) for src, _ in targets],
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 1 if missing else 0
         suffix = " (would delete original)" if args.delete_original else ""
         for src, _ in targets:
             print(f"[DRY-RUN] {src}{suffix}")
         print(f"Found {len(targets)} file(s) to convert.")
         return 1 if missing else 0
+
+    if args.stdout:
+        return _run_stdout_mode(targets, missing)
 
     start = time.perf_counter()
     results: list[ConversionResult] = []
@@ -294,19 +391,46 @@ def main(argv: Sequence[str] | None = None) -> int:
             ok_count += 1
             if res.deleted_original:
                 deleted_count += 1
-            if not args.quiet:
+            if not args.quiet and not args.json:
                 outs = ", ".join(p.name for p in res.outputs)
                 del_note = " (deleted original)" if res.deleted_original else ""
                 print(f"[OK] {res.source} -> {outs}{del_note}")
         elif res.status == "skipped":
             skip_count += 1
-            if not args.quiet:
+            if not args.quiet and not args.json:
                 print(f"[SKIP] {res.source}")
         else:
             err_count += 1
-            print(f"[FAIL] {res.source}: {res.error}", file=sys.stderr)
+            if not args.json:
+                print(f"[FAIL] {res.source}: {res.error}", file=sys.stderr)
 
     elapsed = time.perf_counter() - start
+    if args.json:
+        payload = {
+            "status": "ok" if err_count == 0 else "error",
+            "elapsed_seconds": round(elapsed, 3),
+            "counts": {
+                "converted": ok_count,
+                "skipped": skip_count,
+                "failed": err_count - len(missing),
+                "deleted": deleted_count,
+                "missing": len(missing),
+            },
+            "missing": missing,
+            "results": [
+                {
+                    "source": str(r.source),
+                    "status": r.status,
+                    "outputs": [str(p) for p in r.outputs],
+                    "error": r.error,
+                    "deleted_original": r.deleted_original,
+                }
+                for r in results
+            ],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if err_count == 0 else 1
+
     deleted_summary = (
         f", {deleted_count} original(s) deleted" if deleted_count else ""
     )

@@ -42,6 +42,9 @@ jobs:
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
           Copy-Item "dist\doc2txt-*.whl" -Destination $stage
           Copy-Item "installer\*" -Destination $stage
+          if (Test-Path "skills") {
+            Copy-Item "skills" -Destination $stage -Recurse -Force
+          }
           Copy-Item "README.md" -Destination $stage
           $zipPath = "dist\doc2txt-$tag-windows-installer.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
