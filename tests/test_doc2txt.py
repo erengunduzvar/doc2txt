@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import csv
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -11,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from doc2txt import __version__
 from doc2txt.cli import main as cli_main
 from doc2txt.converters import (
     LEGACY_COM_EXTS,
@@ -18,6 +21,7 @@ from doc2txt.converters import (
     SUPPORTED_SHEET_EXTS,
     SUPPORTED_TEXT_EXTS,
     TEXT_CONVERTERS,
+    convert_dll,
     convert_msg,
 )
 from doc2txt.gui import build_argv_from_state
@@ -443,7 +447,7 @@ class Doc2TxtTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        self.assertIn("1.0.0", proc.stdout)
+        self.assertIn(__version__, proc.stdout)
 
     def test_webview_bridge_exposes_no_public_non_callable_attrs(self) -> None:
         from doc2txt.gui import _WebViewBridge
@@ -672,6 +676,51 @@ class Doc2TxtTests(unittest.TestCase):
             self.assertIn("PROGRAM-ID. HESAP.", (root / "HESAP.txt").read_text(encoding="utf-8"))
             self.assertIn("app.title=Yönetim", (root / "app.txt").read_text(encoding="utf-8"))
             self.assertIn("<name>Türkçe</name>", (root / "config.txt").read_text(encoding="utf-8"))
+
+    def test_dll_conversion(self) -> None:
+        self.assertIn(".dll", SUPPORTED_TEXT_EXTS)
+
+        native_candidates = [
+            Path(r"C:\Windows\System32\version.dll"),
+            Path(sys.executable).parent / "python3.dll",
+        ]
+        native_src = next((p for p in native_candidates if p.exists()), None)
+        self.assertIsNotNone(native_src, "No sample native Windows DLL found for testing")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            native_copy = root / "native_sample.dll"
+            shutil.copy2(native_src, native_copy)
+
+            rc = cli_main([str(native_copy), "-q"])
+            self.assertEqual(rc, 0)
+            out_txt = (root / "native_sample.txt").read_text(encoding="utf-8")
+            self.assertIn("File: native_sample.dll", out_txt)
+            self.assertIn("[Sections]", out_txt)
+            self.assertTrue(
+                "[Exported Functions]" in out_txt or "[Imported DLLs & Functions]" in out_txt,
+                msg="Expected exports or imports section in native DLL output",
+            )
+
+            # Check .NET managed assembly analysis when pythonnet's Python.Runtime.dll is present
+            try:
+                import pythonnet
+
+                rt_candidates = list(Path(pythonnet.__file__).parent.rglob("Python.Runtime.dll"))
+            except ImportError:
+                rt_candidates = []
+            if rt_candidates:
+                managed_copy = root / "managed_sample.dll"
+                shutil.copy2(rt_candidates[0], managed_copy)
+                managed_txt = convert_dll(managed_copy)
+                self.assertIn("[.NET Assembly]", managed_txt)
+                self.assertIn("[Types & Members]", managed_txt)
+
+            # Corrupt/non-PE .dll returns exit code 1 cleanly without crashing
+            bad_dll = root / "corrupt.dll"
+            bad_dll.write_bytes(b"NOT_A_VALID_PE_FILE")
+            rc_bad = cli_main([str(bad_dll), "-q"])
+            self.assertEqual(rc_bad, 1)
 
 
 if __name__ == "__main__":

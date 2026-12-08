@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import email.parser
 import email.policy
 import html
 import io
+import logging
 import posixpath
 import re
 import subprocess
@@ -14,6 +16,7 @@ import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -728,6 +731,284 @@ def convert_tsv(src: Path) -> list[tuple[str, list[list[str]]]]:
     return [(src.stem, rows)]
 
 
+_ASCII_STRING_RE = re.compile(rb"[\x20-\x7e]{6,200}")
+_UTF16LE_STRING_RE = re.compile(rb"(?:[\x20-\x7e]\x00){6,200}")
+
+_PE_MACHINE_NAMES = {
+    0x014C: "x86 (32-bit)",
+    0x8664: "x64 (AMD64)",
+    0x01C4: "ARMv7",
+    0xAA64: "ARM64",
+    0x0200: "IA-64",
+}
+
+
+def _extract_pe_strings(raw: bytes, min_len: int = 6, max_items: int = 100) -> list[str]:
+    """Extract readable ASCII and UTF-16LE strings from a PE binary."""
+    seen: set[str] = set()
+    results: list[str] = []
+
+    def _add(candidate: str) -> None:
+        cleaned = " ".join(candidate.split())
+        if len(cleaned) < min_len:
+            return
+        # Skip repetitive filler like "AAAAAAA" or pure punctuation runs.
+        if len(set(cleaned)) <= 2 or not any(ch.isalnum() for ch in cleaned):
+            return
+        if cleaned not in seen:
+            seen.add(cleaned)
+            results.append(cleaned)
+
+    for match in _ASCII_STRING_RE.finditer(raw):
+        _add(match.group(0).decode("ascii", errors="ignore"))
+        if len(results) >= max_items:
+            return results
+
+    for match in _UTF16LE_STRING_RE.finditer(raw):
+        _add(match.group(0).decode("utf-16le", errors="ignore"))
+        if len(results) >= max_items:
+            return results
+
+    return results
+
+
+def _extract_dotnet_info(src: Path) -> tuple[list[str], bool]:
+    """Extract .NET assembly metadata, namespaces/types/methods, and #US strings."""
+    import dnfile
+
+    logging.getLogger("dnfile").setLevel(logging.CRITICAL)
+    lines: list[str] = ["[.NET Assembly]"]
+    has_user_strings = False
+
+    dn = None
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            dn = dnfile.dnPE(str(src))
+        net = getattr(dn, "net", None)
+        if net is None or getattr(net, "mdtables", None) is None:
+            return [], False
+
+        mdtables = net.mdtables
+        asm_table = getattr(mdtables, "Assembly", None)
+        if asm_table and getattr(asm_table, "rows", None):
+            row = asm_table.rows[0]
+            ver = f"{row.MajorVersion}.{row.MinorVersion}.{row.BuildNumber}.{row.RevisionNumber}"
+            lines.append(f"Assembly: {row.Name} (v{ver})")
+
+        ref_table = getattr(mdtables, "AssemblyRef", None)
+        if ref_table and getattr(ref_table, "rows", None):
+            lines.append("")
+            lines.append("[Referenced Assemblies]")
+            for ref in ref_table.rows[:100]:
+                ver = f"{ref.MajorVersion}.{ref.MinorVersion}.{ref.BuildNumber}.{ref.RevisionNumber}"
+                lines.append(f"- {ref.Name} (v{ver})")
+            if len(ref_table.rows) > 100:
+                lines.append(f"... (+{len(ref_table.rows) - 100} more)")
+
+        typedef_table = getattr(mdtables, "TypeDef", None)
+        if typedef_table and getattr(typedef_table, "rows", None):
+            grouped: dict[str, list[tuple[str, list[str]]]] = {}
+            total_types = 0
+            for td in typedef_table.rows:
+                tname = str(getattr(td, "TypeName", "") or "")
+                tns = str(getattr(td, "TypeNamespace", "") or "") or "(Global)"
+                if not tname or tname == "<Module>" or tname.startswith("<>"):
+                    continue
+                methods: list[str] = []
+                for m_ref in getattr(td, "MethodList", None) or []:
+                    m_row = getattr(m_ref, "row", None)
+                    m_name = str(getattr(m_row, "Name", "") or "") if m_row is not None else ""
+                    if m_name and not m_name.startswith("<"):
+                        methods.append(m_name)
+                grouped.setdefault(tns, []).append((tname, methods))
+                total_types += 1
+
+            if total_types:
+                lines.append("")
+                lines.append("[Types & Members]")
+                emitted_types = 0
+                for ns, items in grouped.items():
+                    if emitted_types >= 250:
+                        break
+                    lines.append(f"Namespace {ns}:")
+                    for tname, methods in items:
+                        if emitted_types >= 250:
+                            break
+                        if methods:
+                            shown = methods[:40]
+                            suffix = f", ... (+{len(methods) - 40} more)" if len(methods) > 40 else ""
+                            lines.append(f"  class/type {tname}: {', '.join(shown)}{suffix}")
+                        else:
+                            lines.append(f"  class/type {tname}")
+                        emitted_types += 1
+                if total_types > 250:
+                    lines.append(f"... (+{total_types - 250} more types)")
+
+        us_heap = getattr(net, "user_strings", None)
+        if us_heap is not None:
+            us_size = us_heap.sizeof()
+            us_seen: set[str] = set()
+            us_list: list[str] = []
+            idx = 1
+            while idx < us_size and len(us_list) < 100:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        entry = us_heap.get(idx)
+                    except Exception:  # noqa: BLE001
+                        entry = None
+                val = getattr(entry, "value", None) if entry is not None else None
+                if isinstance(val, str):
+                    cleaned = " ".join(val.split())
+                    if 4 <= len(cleaned) <= 200 and cleaned not in us_seen:
+                        us_seen.add(cleaned)
+                        us_list.append(cleaned)
+                step = (
+                    max(1, entry.sizeof())
+                    if entry is not None and hasattr(entry, "sizeof")
+                    else len(getattr(entry, "raw_data", b"")) or 1
+                )
+                idx += max(1, step)
+
+            if us_list:
+                has_user_strings = True
+                lines.append("")
+                lines.append("[.NET User Strings]")
+                lines.extend(f"- {s}" for s in us_list)
+    except Exception as exc:  # noqa: BLE001
+        lines.append(f"(Partial .NET metadata read error: {exc})")
+    finally:
+        if dn is not None:
+            dn.close()
+
+    return lines, has_user_strings
+
+
+def convert_dll(src: Path) -> str:
+    """Extract static PE headers, version info, exports, imports, .NET types, and strings from a .dll."""
+    import pefile
+
+    try:
+        pe = pefile.PE(str(src), fast_load=False)
+    except pefile.PEFormatError as exc:
+        raise ValueError(f"Invalid PE/DLL file: {src.name}") from exc
+
+    sections_out: list[str] = []
+    try:
+        file_size = src.stat().st_size
+        magic = getattr(pe.OPTIONAL_HEADER, "Magic", 0)
+        pe_kind = "PE32+ (64-bit)" if magic == 0x20B else "PE32 (32-bit)"
+        machine = getattr(pe.FILE_HEADER, "Machine", 0)
+        arch = _PE_MACHINE_NAMES.get(machine, f"0x{machine:04X}")
+
+        clr_dir = None
+        if hasattr(pe, "OPTIONAL_HEADER") and hasattr(pe.OPTIONAL_HEADER, "DATA_DIRECTORY"):
+            idx = pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR"]
+            if idx < len(pe.OPTIONAL_HEADER.DATA_DIRECTORY):
+                clr_dir = pe.OPTIONAL_HEADER.DATA_DIRECTORY[idx]
+        is_dotnet = bool(clr_dir and getattr(clr_dir, "VirtualAddress", 0))
+        bin_type = ".NET Managed Assembly" if is_dotnet else "Native Windows DLL"
+
+        ts_raw = getattr(pe.FILE_HEADER, "TimeDateStamp", 0)
+        ts_str = (
+            datetime.fromtimestamp(ts_raw, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            if ts_raw
+            else "N/A"
+        )
+
+        header_lines = [
+            f"File: {src.name} ({file_size:,} bytes)",
+            f"Format: {pe_kind} | Architecture: {arch}",
+            f"Type: {bin_type}",
+            f"Compile Timestamp: {ts_str}",
+        ]
+        sections_out.append("\n".join(header_lines))
+
+        # Version Info
+        version_items: list[str] = []
+        for file_info in getattr(pe, "FileInfo", []) or []:
+            info_entries = file_info if isinstance(file_info, list) else [file_info]
+            for entry in info_entries:
+                for st in getattr(entry, "StringTable", []) or []:
+                    for k, v in (getattr(st, "entries", {}) or {}).items():
+                        key = k.decode("utf-8", errors="replace") if isinstance(k, bytes) else str(k)
+                        val = v.decode("utf-8", errors="replace") if isinstance(v, bytes) else str(v)
+                        val = val.strip()
+                        if val:
+                            version_items.append(f"{key}: {val}")
+        if version_items:
+            sections_out.append("[Version Info]\n" + "\n".join(version_items))
+
+        # Sections
+        if getattr(pe, "sections", None):
+            sec_lines = ["[Sections]"]
+            for sec in pe.sections:
+                sec_name = sec.Name.rstrip(b"\x00").decode("utf-8", errors="replace")
+                entropy = sec.get_entropy()
+                note = " (high entropy / possibly packed)" if entropy > 7.2 else ""
+                sec_lines.append(
+                    f"- {sec_name}: virtual={sec.Misc_VirtualSize:,}B, raw={sec.SizeOfRawData:,}B, "
+                    f"entropy={entropy:.2f}{note}"
+                )
+            sections_out.append("\n".join(sec_lines))
+
+        # .NET Metadata (if managed)
+        has_dotnet_strings = False
+        if is_dotnet:
+            dotnet_lines, has_dotnet_strings = _extract_dotnet_info(src)
+            if dotnet_lines:
+                sections_out.append("\n".join(dotnet_lines))
+
+        # Exports
+        exp_dir = getattr(pe, "DIRECTORY_ENTRY_EXPORT", None)
+        if exp_dir and getattr(exp_dir, "symbols", None):
+            symbols = exp_dir.symbols
+            exp_lines = [f"[Exported Functions] ({len(symbols)})"]
+            for sym in symbols[:500]:
+                name = (
+                    sym.name.decode("utf-8", errors="replace")
+                    if isinstance(sym.name, bytes)
+                    else (sym.name or f"ordinal_{sym.ordinal}")
+                )
+                exp_lines.append(f"- {name} (ordinal {sym.ordinal})")
+            if len(symbols) > 500:
+                exp_lines.append(f"... (+{len(symbols) - 500} more)")
+            sections_out.append("\n".join(exp_lines))
+
+        # Imports
+        imp_entries = getattr(pe, "DIRECTORY_ENTRY_IMPORT", None)
+        if imp_entries:
+            imp_lines = ["[Imported DLLs & Functions]"]
+            for entry in imp_entries:
+                dll_name = (
+                    entry.dll.decode("utf-8", errors="replace")
+                    if isinstance(entry.dll, bytes)
+                    else str(entry.dll)
+                )
+                funcs = []
+                for imp in getattr(entry, "imports", []) or []:
+                    if imp.name:
+                        funcs.append(
+                            imp.name.decode("utf-8", errors="replace")
+                            if isinstance(imp.name, bytes)
+                            else str(imp.name)
+                        )
+                    else:
+                        funcs.append(f"ordinal_{imp.ordinal}")
+                shown = funcs[:60]
+                suffix = f", ... (+{len(funcs) - 60} more)" if len(funcs) > 60 else ""
+                imp_lines.append(f"- {dll_name}: {', '.join(shown)}{suffix}")
+            sections_out.append("\n".join(imp_lines))
+    finally:
+        pe.close()
+
+    if not has_dotnet_strings:
+        extracted = _extract_pe_strings(src.read_bytes(), min_len=6, max_items=100)
+        if extracted:
+            sections_out.append("[Extracted Strings]\n" + "\n".join(f"- {s}" for s in extracted))
+
+    return "\n\n".join(sections_out).strip()
+
+
 TEXT_CONVERTERS = {
     ".docx": convert_docx,
     ".docm": convert_docx,
@@ -750,6 +1031,7 @@ TEXT_CONVERTERS = {
     ".mht": convert_mhtml,
     ".mhtml": convert_mhtml,
     ".epub": convert_epub,
+    ".dll": convert_dll,
     ".doc": convert_legacy_com,
     ".dot": convert_legacy_com,
     ".ppt": convert_legacy_com,

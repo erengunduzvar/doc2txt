@@ -731,7 +731,7 @@ def render_gui_html(initial_state: dict[str, Any], version: str) -> str:
       <h2 class="section-title">Filtre ve Performans</h2>
       <div class="filter-grid">
         <div class="field">
-          <label class="field-label" for="inp-ext">Uzantı Filtresi <span class="hint">(--ext, örn: docx,xlsx,msg,eml,rpgle)</span></label>
+          <label class="field-label" for="inp-ext">Uzantı Filtresi <span class="hint">(--ext, örn: docx,xlsx,msg,eml,rpgle,dll)</span></label>
           <input id="inp-ext" type="text" placeholder="Boş bırakılırsa tüm desteklenen uzantılar" />
         </div>
         <div class="field">

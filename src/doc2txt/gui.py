@@ -229,7 +229,7 @@ class Doc2TxtApp:
         )
         ttk.Label(
             filter_box,
-            text="Örnek: docx,xlsx,msg,eml,rpgle (boş bırakılırsa tüm desteklenen uzantılar)",
+            text="Örnek: docx,xlsx,msg,eml,rpgle,dll (boş bırakılırsa tüm desteklenen uzantılar)",
             style="Muted.TLabel",
         ).grid(row=2, column=1, columnspan=3, sticky=tk.W, pady=(3, 0))
 
